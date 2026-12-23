@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Scraper, Binary Archiver, and Static Catalog Generator for SA DIT Standard Road Sign Index.
+Scraper and Static Catalog Generator for SA DIT Standard Road Sign Index.
 - Scrapes sign indexes, series, and sign records via DIT API.
-- Downloads sign images and PDFs temporarily and uploads them to GitHub Releases.
-- Links catalog entries directly to permanent GitHub Release asset download URLs.
+- Links sign images and specifications directly to official DIT static asset URLs.
 - Supports sample size limits (`--limit N`) and verbose debugging (`--debug`).
+- Generates:
+    - public/data/catalog.json (structured sign catalog & hierarchy)
+    - CATALOG.md (formatted Markdown table index)
 """
 
 import os
@@ -12,7 +14,6 @@ import sys
 import json
 import time
 import argparse
-import tempfile
 import urllib.request
 import urllib.parse
 from datetime import datetime, timezone
@@ -22,11 +23,8 @@ import signal
 signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
 signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
 
-from release_archive import ReleaseManager, upload_release_asset, update_changelog, calculate_sha256
-
 API_BASE = "https://d2pagjgnt5.execute-api.ap-southeast-2.amazonaws.com/Production/api/v1"
 ASSET_BASE = "https://signindex.dit.sa.gov.au/assets"
-GITHUB_REPO = os.environ.get("GITHUB_REPOSITORY", "southausarchive/sign-index")
 
 DEFAULT_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -41,7 +39,6 @@ class SignIndexScraper:
         self.limit = limit
         self.debug = debug
         self.manifest = self._load_manifest()
-        self.release_manager = ReleaseManager(repo_slug=GITHUB_REPO)
 
     def _log(self, msg: str):
         if self.debug:
@@ -75,18 +72,8 @@ class SignIndexScraper:
             print(f"[ERROR] Failed to fetch {url}: {e}", file=sys.stderr)
             return None
 
-    def download_to_temp(self, url: str, temp_filepath: str) -> bool:
-        try:
-            req = urllib.request.Request(url, headers=DEFAULT_HEADERS)
-            with urllib.request.urlopen(req, timeout=30) as resp, open(temp_filepath, 'wb') as out:
-                out.write(resp.read())
-            return True
-        except Exception as e:
-            print(f"[ERROR] Failed to download {url}: {e}", file=sys.stderr)
-            return False
-
     def scrape(self):
-        print("Starting DIT Sign Index scrape & GitHub Release archiving...")
+        print("Starting DIT Sign Index scrape...")
         
         indexes = self.fetch_api("/signIndexes") or []
         index_map = {item['id']: item for item in indexes}
@@ -105,7 +92,6 @@ class SignIndexScraper:
 
         catalog_signs = []
         tree_hierarchy = {}
-        changelog_events = []
 
         for idx in indexes:
             cat_name = idx.get('name', 'Uncategorized').strip()
@@ -131,42 +117,10 @@ class SignIndexScraper:
             if series_name not in tree_hierarchy[cat_name]["series"]:
                 tree_hierarchy[cat_name]["series"][series_name] = {"id": series_id, "name": series_name, "signs": []}
 
-            # Archive assets to GitHub Releases
-            tag = self.release_manager.get_tag_for_upload()
-            
-            thumb_filename = f"thumb_{sign_id}.png"
-            normal_filename = f"sign_{sign_id}.png"
-            
-            thumb_url_source = f"{ASSET_BASE}/signs/thumbs/{sign_id}.png"
-            normal_url_source = f"{ASSET_BASE}/signs/normal/{sign_id}.png"
-
-            pdf_url_source = f"{API_BASE}/signs/pdf/{sign_id}" if sign.get('pdfFileOption') == 'Y' else None
-            pdf_filename = f"spec_{sign_id}.pdf" if pdf_url_source else None
-
-            # Download & upload thumbnail
-            thumb_release_url = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/{thumb_filename}"
-            normal_release_url = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/{normal_filename}"
-            pdf_release_url = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/{pdf_filename}" if pdf_filename else None
-
-            with tempfile.TemporaryDirectory() as tmpdir:
-                # Thumbnail
-                t_path = os.path.join(tmpdir, thumb_filename)
-                if self.download_to_temp(thumb_url_source, t_path):
-                    if upload_release_asset(tag, t_path, thumb_filename, repo_slug=GITHUB_REPO):
-                        self.release_manager.record_upload(tag)
-
-                # Normal Image
-                n_path = os.path.join(tmpdir, normal_filename)
-                if self.download_to_temp(normal_url_source, n_path):
-                    if upload_release_asset(tag, n_path, normal_filename, repo_slug=GITHUB_REPO):
-                        self.release_manager.record_upload(tag)
-
-                # PDF Spec
-                if pdf_url_source and pdf_filename:
-                    p_path = os.path.join(tmpdir, pdf_filename)
-                    if self.download_to_temp(pdf_url_source, p_path):
-                        if upload_release_asset(tag, p_path, pdf_filename, repo_slug=GITHUB_REPO):
-                            self.release_manager.record_upload(tag)
+            # Direct official DIT static asset URLs
+            thumb_url = f"{ASSET_BASE}/signs/thumbs/{sign_id}.png"
+            normal_url = f"{ASSET_BASE}/signs/normal/{sign_id}.png"
+            pdf_url = f"{API_BASE}/signs/pdf/{sign_id}" if sign.get('pdfFileOption') == 'Y' else None
 
             sign_record = {
                 "id": sign_id,
@@ -180,26 +134,15 @@ class SignIndexScraper:
                 "createdDate": sign.get('createdDate'),
                 "updatedDate": sign.get('updatedDate'),
                 "detail": sign.get('detail', []),
-                "imageUrl": normal_release_url,
-                "thumbUrl": thumb_release_url,
-                "pdfUrl": pdf_release_url
+                "imageUrl": normal_url,
+                "thumbUrl": thumb_url,
+                "pdfUrl": pdf_url
             }
 
             tree_hierarchy[cat_name]["series"][series_name]["signs"].append(sign_record)
             catalog_signs.append(sign_record)
 
-            str_id = str(sign_id)
-            if str_id not in self.manifest["signs"]:
-                self.manifest["signs"][str_id] = {"first_seen": datetime.now(timezone.utc).isoformat()}
-                changelog_events.append({"type": "add", "id": sign_id, "name": sign.get('name')})
-
-            if (i + 1) % 50 == 0:
-                print(f"Processed and archived {i + 1}/{len(signs)} signs...")
-
         self.save_manifest()
-        if changelog_events:
-            update_changelog(changelog_events)
-
         return catalog_signs, tree_hierarchy
 
     def generate_outputs(self, catalog_signs: List[Dict[str, Any]], tree_hierarchy: Dict[str, Any],
@@ -248,7 +191,7 @@ def main():
     scraper = SignIndexScraper(manifest_path=args.manifest, limit=args.limit, debug=args.debug)
     signs, tree = scraper.scrape()
     scraper.generate_outputs(signs, tree, catalog_json_path=args.catalog_json, catalog_md_path=args.catalog_md)
-    print("Scraping, GitHub Release archiving, and catalog generation completed successfully.")
+    print("Scraping and catalog generation completed successfully.")
 
 if __name__ == "__main__":
     main()
