@@ -2,9 +2,8 @@
 """
 Scraper and Static Catalog Generator for SA DIT Standard Road Sign Index.
 - Scrapes sign indexes, series, and sign records via DIT API.
-- Captures Sign Code, Name, Description, Category, Series, Dimensions, Images, and PDFs.
+- Downloads sign thumbnails and normal images locally from DIT static assets to prevent OpaqueResponseBlocking (CORB).
 - Supports sample size limits (`--limit N`) and verbose debugging (`--debug`).
-- Maintains persistent document records in data/manifest.json.
 - Generates:
     - public/data/catalog.json (structured sign catalog & hierarchy)
     - CATALOG.md (formatted Markdown table index)
@@ -15,7 +14,6 @@ import sys
 import json
 import time
 import argparse
-import hashlib
 import urllib.request
 import urllib.parse
 from datetime import datetime, timezone
@@ -26,6 +24,7 @@ signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
 signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
 
 API_BASE = "https://d2pagjgnt5.execute-api.ap-southeast-2.amazonaws.com/Production/api/v1"
+ASSET_BASE = "https://signindex.dit.sa.gov.au/assets"
 
 DEFAULT_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -34,11 +33,13 @@ DEFAULT_HEADERS = {
 
 class SignIndexScraper:
     def __init__(self, manifest_path: str = "data/manifest.json",
-                 delay: float = 0.2, limit: int = 0, debug: bool = False):
+                 delay: float = 0.05, limit: int = 0, debug: bool = False,
+                 assets_dir: str = "public/assets/signs"):
         self.manifest_path = manifest_path
         self.delay = delay
         self.limit = limit
         self.debug = debug
+        self.assets_dir = assets_dir
         self.manifest = self._load_manifest()
 
     def _log(self, msg: str):
@@ -49,9 +50,7 @@ class SignIndexScraper:
         if os.path.exists(self.manifest_path):
             try:
                 with open(self.manifest_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    self._log(f"Loaded existing manifest with {len(data.get('signs', {}))} records.")
-                    return data
+                    return json.load(f)
             except Exception as e:
                 print(f"[WARN] Failed to load manifest: {e}", file=sys.stderr)
         return {"signs": {}, "last_updated": None}
@@ -61,7 +60,6 @@ class SignIndexScraper:
         self.manifest["last_updated"] = datetime.now(timezone.utc).isoformat()
         with open(self.manifest_path, 'w', encoding='utf-8') as f:
             json.dump(self.manifest, f, indent=2)
-        self._log(f"Manifest saved to {self.manifest_path}")
 
     def fetch_api(self, endpoint: str) -> Any:
         url = f"{API_BASE}{endpoint}"
@@ -76,20 +74,30 @@ class SignIndexScraper:
             print(f"[ERROR] Failed to fetch {url}: {e}", file=sys.stderr)
             return None
 
+    def download_asset(self, url: str, dest_path: str) -> bool:
+        if os.path.exists(dest_path) and os.path.getsize(dest_path) > 0:
+            return True
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        try:
+            req = urllib.request.Request(url, headers=DEFAULT_HEADERS)
+            with urllib.request.urlopen(req, timeout=30) as resp, open(dest_path, 'wb') as out:
+                out.write(resp.read())
+            return True
+        except Exception as e:
+            self._log(f"Failed to download asset {url}: {e}")
+            return False
+
     def scrape(self):
-        print("Starting DIT Sign Index scrape...")
+        print("Starting DIT Sign Index scrape & asset archiving...")
         
-        # 1. Fetch categories (Sign Indexes)
         indexes = self.fetch_api("/signIndexes") or []
         index_map = {item['id']: item for item in indexes}
         print(f"Fetched {len(indexes)} sign categories.")
 
-        # 2. Fetch series
         series_list = self.fetch_api("/series") or []
         series_map = {item['id']: item for item in series_list}
         print(f"Fetched {len(series_list)} sign series.")
 
-        # 3. Fetch all signs
         signs = self.fetch_api("/signs") or []
         print(f"Fetched {len(signs)} total signs from API.")
 
@@ -108,7 +116,10 @@ class SignIndexScraper:
                 "series": {}
             }
 
-        for sign in signs:
+        os.makedirs(os.path.join(self.assets_dir, "thumbs"), exist_ok=True)
+        os.makedirs(os.path.join(self.assets_dir, "normal"), exist_ok=True)
+
+        for i, sign in enumerate(signs):
             sign_id = sign.get('id')
             series_id = sign.get('seriesId')
             
@@ -124,6 +135,18 @@ class SignIndexScraper:
             if series_name not in tree_hierarchy[cat_name]["series"]:
                 tree_hierarchy[cat_name]["series"][series_name] = {"id": series_id, "name": series_name, "signs": []}
 
+            thumb_rel = f"assets/signs/thumbs/{sign_id}.png"
+            normal_rel = f"assets/signs/normal/{sign_id}.png"
+            
+            thumb_abs = os.path.join("public", thumb_rel)
+            normal_abs = os.path.join("public", normal_rel)
+
+            thumb_url = f"{ASSET_BASE}/signs/thumbs/{sign_id}.png"
+            normal_url = f"{ASSET_BASE}/signs/normal/{sign_id}.png"
+
+            self.download_asset(thumb_url, thumb_abs)
+            self.download_asset(normal_url, normal_abs)
+
             sign_record = {
                 "id": sign_id,
                 "seriesId": series_id,
@@ -136,20 +159,16 @@ class SignIndexScraper:
                 "createdDate": sign.get('createdDate'),
                 "updatedDate": sign.get('updatedDate'),
                 "detail": sign.get('detail', []),
-                "imageUrl": f"https://d2pagjgnt5.execute-api.ap-southeast-2.amazonaws.com/Production/api/v1/signs/normal/{sign_id}.png",
-                "thumbUrl": f"https://d2pagjgnt5.execute-api.ap-southeast-2.amazonaws.com/Production/api/v1/signs/thumbs/{sign_id}.png",
-                "pdfUrl": f"https://d2pagjgnt5.execute-api.ap-southeast-2.amazonaws.com/Production/api/v1/signs/pdf/{sign_id}" if sign.get('pdfFileOption') == 'Y' else None
+                "imageUrl": normal_rel,
+                "thumbUrl": thumb_rel,
+                "pdfUrl": f"{API_BASE}/signs/pdf/{sign_id}" if sign.get('pdfFileOption') == 'Y' else None
             }
 
             tree_hierarchy[cat_name]["series"][series_name]["signs"].append(sign_record)
             catalog_signs.append(sign_record)
 
-            str_id = str(sign_id)
-            if str_id not in self.manifest["signs"]:
-                self.manifest["signs"][str_id] = {
-                    "first_seen": datetime.now(timezone.utc).isoformat(),
-                    "versions": []
-                }
+            if (i + 1) % 200 == 0:
+                print(f"Processed and archived {i + 1}/{len(signs)} signs...")
 
         self.save_manifest()
         return catalog_signs, tree_hierarchy
@@ -200,7 +219,7 @@ def main():
     scraper = SignIndexScraper(manifest_path=args.manifest, limit=args.limit, debug=args.debug)
     signs, tree = scraper.scrape()
     scraper.generate_outputs(signs, tree, catalog_json_path=args.catalog_json, catalog_md_path=args.catalog_md)
-    print("Scraping and catalog generation completed successfully.")
+    print("Scraping, asset archiving, and catalog generation completed successfully.")
 
 if __name__ == "__main__":
     main()
