@@ -281,7 +281,7 @@
         const res = await fetch('data/catalog.json');
         catalogData = await res.json();
         
-        document.getElementById('statsBarinnerText').textContent = '';
+        document.getElementById('statsBar').textContent = '';
         populateFilters();
         renderSigns(catalogData.signs);
         document.getElementById('statsBar').textContent = `Showing ${catalogData.signs.length} of ${catalogData.total_signs} archived signs (Generated: ${new Date(catalogData.generated_at).toLocaleString()})`;
