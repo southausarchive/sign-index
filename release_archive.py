@@ -1,4 +1,3 @@
-#!/usr/init/env python3
 #!/usr/bin/env python3
 """
 Release Archive Sync Engine for SA DIT Sign Index.
@@ -12,7 +11,6 @@ Release Archive Sync Engine for SA DIT Sign Index.
 import os
 import sys
 import json
-import time
 import hashlib
 import subprocess
 from datetime import datetime, timezone
@@ -20,10 +18,6 @@ from typing import Dict, Any, List, Optional
 
 CHANGELOG_PATH = "CHANGELOG.md"
 CHANGELOG_JSON_PATH = "public/data/changelog.json"
-
-DEFAULT_HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-}
 
 def calculate_sha256(filepath: str) -> str:
     h = hashlib.sha256()
@@ -124,7 +118,9 @@ def ensure_release_exists(tag: str, repo_slug: Optional[str] = None):
         ]
         if repo_slug:
             create_cmd.extend(["--repo", repo_slug])
-        subprocess.run(create_cmd, capture_output=True, text=True)
+        create_res = subprocess.run(create_cmd, capture_output=True, text=True)
+        if create_res.returncode != 0:
+            sys.stderr.write(f"[ERROR] Failed to create release {tag}: {create_res.stderr}\n")
 
 def upload_release_asset(tag: str, filepath: str, asset_name: str, repo_slug: Optional[str] = None) -> bool:
     ensure_release_exists(tag, repo_slug)
@@ -137,6 +133,8 @@ def upload_release_asset(tag: str, filepath: str, asset_name: str, repo_slug: Op
         cmd.extend(["--repo", repo_slug])
 
     res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        sys.stderr.write(f"[ERROR] Failed to upload asset {asset_name} to {tag}: {res.stderr}\n")
     return res.returncode == 0
 
 def update_changelog(changes: List[Dict[str, Any]]):
