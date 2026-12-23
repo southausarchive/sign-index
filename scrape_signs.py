@@ -82,7 +82,7 @@ class SignIndexScraper:
                 out.write(resp.read())
             return True
         except Exception as e:
-            self._log(f"Failed to download {url}: {e}")
+            print(f"[ERROR] Failed to download {url}: {e}", file=sys.stderr)
             return False
 
     def scrape(self):

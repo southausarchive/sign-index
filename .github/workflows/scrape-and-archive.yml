@@ -52,6 +52,7 @@ jobs:
         id: scrape
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           LIMIT_ARG="${{ github.event.inputs.limit || '0' }}"
           python scrape_signs.py \
