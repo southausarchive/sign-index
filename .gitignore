@@ -1,0 +1,25 @@
+# Dynamically generated catalog and manifest data
+CATALOG.md
+data/manifest.json
+data/content-cache.json
+public/data/content-index.json
+public/data/catalog.json
+
+# Dynamically generated SEO pages, sitemap, resolvers, and robots.txt
+public/documents/
+public/download/
+public/archive-index.html
+public/sitemap.xml
+public/robots.txt
+public/data/changelog.json
+
+# Temporary downloads and caches
+tmp_downloads/
+*.tmp
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/

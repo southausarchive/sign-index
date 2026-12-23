@@ -1,0 +1,141 @@
+name: Scrape Sign Index & Deploy Catalog
+
+on:
+  schedule:
+    # Run at midnight every day
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'Limit signs to scrape (0 for unlimited)'
+        required: false
+        default: '0'
+      clear_cache:
+        description: 'Start fresh without restoring previous manifest cache'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+  issues: write
+
+concurrency:
+  group: 'sign-catalog-sync'
+  cancel-in-progress: true
+
+jobs:
+  scrape-and-build:
+    name: Scrape & Build Sign Index
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Restore Manifest Cache
+        if: ${{ !(github.event.inputs.clear_cache == 'true' || github.event.inputs.clear_cache == true) }}
+        uses: actions/cache@v4
+        with:
+          path: data/manifest.json
+          key: manifest-${{ github.run_id }}
+          restore-keys: |
+            manifest-
+
+      - name: Scrape DIT Sign Index
+        id: scrape
+        run: |
+          LIMIT_ARG="${{ github.event.inputs.limit || '0' }}"
+          python scrape_signs.py \
+            --limit "$LIMIT_ARG" \
+            --manifest data/manifest.json \
+            --catalog-json public/data/catalog.json \
+            --catalog-md CATALOG.md
+
+      - name: Generate Sitemap & SEO
+        run: |
+          python generate_seo.py
+
+      - name: Upload public site for deployment
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-site
+          path: ./public
+          retention-days: 1
+
+      - name: Save Manifest Cache
+        uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: data/manifest.json
+          key: manifest-${{ github.run_id }}
+
+      - name: Report Build Failure & Open Alert Issue
+        if: failure()
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const repo = context.repo;
+            const runUrl = `https://github.com/${repo.owner}/${repo.repo}/actions/runs/${context.runId}`;
+            const title = `🚨 Workflow Failure: Scrape & Build Sign Index failed`;
+            const body = `Automated GitHub Actions run failed during scraping or catalog building.\n\n- **Workflow:** ${context.workflow}\n- **Run ID:** ${context.runId}\n- **Run URL:** ${runUrl}\n- **Commit:** ${context.sha}\n\nPlease check workflow logs for details.`;
+            
+            const issues = await github.rest.issues.listForRepo({
+              owner: repo.owner,
+              repo: repo.repo,
+              state: 'open',
+              labels: ['workflow-alert']
+            });
+            
+            if (issues.data.length > 0) {
+              await github.rest.issues.createComment({
+                owner: repo.owner,
+                repo: repo.repo,
+                issue_number: issues.data[0].number,
+                body: `New failure in run ${runUrl}:\n\n${body}`
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: repo.owner,
+                repo: repo.repo,
+                title: title,
+                body: body,
+                labels: ['workflow-alert', 'bug']
+              });
+            }
+
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    needs: [scrape-and-build]
+    if: ${{ !cancelled() && needs.scrape-and-build.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download public site artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: public-site
+          path: ./public
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v4
+
+      - name: Upload artifact to Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: './public'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
